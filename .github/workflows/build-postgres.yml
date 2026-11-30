@@ -14,7 +14,8 @@ name: Build image (Kimai with PostgreSQL)
 # Before building, the linuxserver.io release is merged into main. A merge conflict stops the workflow:
 # nothing is pushed or built, the job summary lists the files.
 #
-# Requires the secret SYNC_TOKEN (pushing workflow files from linuxserver.io needs more than the default token).
+# Requires the GitHub App described in POSTGRESQL.md (variable SYNC_APP_CLIENT_ID, secret SYNC_APP_PRIVATE_KEY):
+# pushing workflow files from linuxserver.io needs more than the default token.
 
 on:
   workflow_dispatch:
@@ -104,12 +105,23 @@ jobs:
     outputs:
       sha: ${{ steps.merge.outputs.sha }}
     steps:
+      - name: Token of the sync GitHub App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: docker-kimai
+          permission-contents: write
+          permission-workflows: write
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.SYNC_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Merge the linuxserver.io release
         id: merge
