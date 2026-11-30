@@ -1,12 +1,18 @@
 name: Build image (Kimai with PostgreSQL)
 
 # Fork only: linuxserver.io builds its images with Jenkins, which does not run on forks.
-# Builds Dockerfile (amd64) and Dockerfile.aarch64 (arm64) unchanged, with the latest release of fouteox/kimai
+# Merges the changes of linuxserver/docker-kimai first (a conflict stops the workflow, nothing is pushed),
+# then builds Dockerfile (amd64) and Dockerfile.aarch64 (arm64) unchanged, with the latest release of fouteox/kimai
 # (Kimai 2 with PostgreSQL support), and publishes a multi-arch image to ghcr.io.
-# Runs on demand and every Monday, to get the updates of the linuxserver.io base image.
+# Runs on each release of fouteox/kimai (sent by its postgres-release.yaml), on demand, and every Monday
+# to get the updates of the linuxserver.io base image.
+#
+# Requires the secret SYNC_TOKEN (pushing workflow files from linuxserver.io needs more than the default token).
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [kimai-release]
   schedule:
     - cron: '41 4 * * 1'
 
@@ -17,10 +23,48 @@ concurrency:
 permissions: {}
 
 jobs:
-  release:
-    name: Find Kimai release
+  sync:
+    name: Merge linuxserver/docker-kimai
     runs-on: ubuntu-latest
     if: github.repository_owner != 'linuxserver'
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch https://github.com/linuxserver/docker-kimai.git main
+          if ! git merge --no-edit FETCH_HEAD; then
+            {
+              echo "### Conflict with linuxserver/docker-kimai, nothing was pushed or built"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+              echo
+              echo "Merge linuxserver/docker-kimai main locally, push main, then run this workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            echo "::error::Merge conflict with linuxserver/docker-kimai, see the job summary"
+            exit 1
+          fi
+          git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Merged linuxserver/docker-kimai: $(git log -1 --format=%h FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Find Kimai release
+    needs: sync
+    runs-on: ubuntu-latest
     outputs:
       kimai_release: ${{ steps.release.outputs.kimai_release }}
       image: ${{ steps.release.outputs.image }}
@@ -44,7 +88,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.arch }}
-    needs: release
+    needs: [sync, release]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -62,6 +106,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.sync.outputs.sha }}
           persist-credentials: false
 
       - name: Install buildx
