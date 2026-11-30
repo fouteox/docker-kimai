@@ -1,32 +1,104 @@
 name: Build image (Kimai with PostgreSQL)
 
 # Fork only: linuxserver.io builds its images with Jenkins, which does not run on forks.
-# Merges the changes of linuxserver/docker-kimai first (a conflict stops the workflow, nothing is pushed),
-# then builds Dockerfile (amd64) and Dockerfile.aarch64 (arm64) unchanged, with the latest release of fouteox/kimai
-# (Kimai 2 with PostgreSQL support), and publishes a multi-arch image to ghcr.io.
-# Runs on each release of fouteox/kimai (sent by its postgres-release.yaml), on demand, and every Monday
-# to get the updates of the linuxserver.io base image.
+#
+# One image = one release of fouteox/kimai (Kimai 2 with PostgreSQL support, e.g. 2.74.0-postgres)
+#           + one release of linuxserver/docker-kimai (packaging, e.g. 2.74.0-ls123).
+# It is published as ghcr.io/fouteox/kimai-linuxserver:<kimai release>-<ls revision> (2.74.0-postgres-ls123),
+# :<kimai release> and :latest, for amd64 and arm64.
+#
+# Triggers: each release of fouteox/kimai (event sent by its postgres-release.yaml), a daily check for a new
+# linuxserver.io release, and "Run workflow". When the image for this pair of releases already exists, nothing
+# is built (no double builds), unless "force" is set.
+#
+# Before building, the linuxserver.io release is merged into main. A merge conflict stops the workflow:
+# nothing is pushed or built, the job summary lists the files.
 #
 # Requires the secret SYNC_TOKEN (pushing workflow files from linuxserver.io needs more than the default token).
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if the image already exists'
+        type: boolean
+        default: false
   repository_dispatch:
     types: [kimai-release]
   schedule:
-    - cron: '41 4 * * 1'
+    - cron: '41 4 * * *'
 
 concurrency:
   group: build-postgres
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions: {}
 
 jobs:
-  sync:
-    name: Merge linuxserver/docker-kimai
+  plan:
+    name: Find releases
     runs-on: ubuntu-latest
     if: github.repository_owner != 'linuxserver'
+    permissions:
+      packages: read # check if the image exists
+    outputs:
+      kimai_release: ${{ steps.releases.outputs.kimai_release }}
+      ls_release: ${{ steps.releases.outputs.ls_release }}
+      tag: ${{ steps.releases.outputs.tag }}
+      image: ${{ steps.releases.outputs.image }}
+      build: ${{ steps.exists.outputs.build }}
+    steps:
+      - name: Latest releases
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          kimai=$(gh api "repos/${OWNER}/kimai/releases/latest" --jq .tag_name)
+          ls=$(gh api repos/linuxserver/docker-kimai/releases/latest --jq .tag_name)
+          if [[ ! $kimai =~ ^[0-9]+\.[0-9]+\.[0-9]+-postgres(\.[0-9]+)?$ ]]; then
+            echo "::error::Unexpected release of ${OWNER}/kimai: ${kimai}"
+            exit 1
+          fi
+          if [[ ! $ls =~ -(ls[0-9]+)$ ]]; then
+            echo "::error::Unexpected release of linuxserver/docker-kimai: ${ls}"
+            exit 1
+          fi
+          tag="${kimai}-${BASH_REMATCH[1]}"
+          {
+            echo "kimai_release=${kimai}"
+            echo "ls_release=${ls}"
+            echo "tag=${tag}"
+            echo "image=ghcr.io/${OWNER,,}/kimai-linuxserver"
+          } >> "$GITHUB_OUTPUT"
+          echo "${OWNER}/kimai ${kimai} + linuxserver/docker-kimai ${ls} = image tag ${tag}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Does the image exist?
+        id: exists
+        env:
+          IMAGE: ${{ steps.releases.outputs.image }}
+          TAG: ${{ steps.releases.outputs.tag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          if [ "$FORCE" != "true" ] && docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
+            echo "${IMAGE}:${TAG} already exists, nothing to build." >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync:
+    name: Merge linuxserver/docker-kimai
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
@@ -39,56 +111,37 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }}
 
-      - name: Merge upstream
+      - name: Merge the linuxserver.io release
         id: merge
+        env:
+          LS_RELEASE: ${{ needs.plan.outputs.ls_release }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git fetch https://github.com/linuxserver/docker-kimai.git main
-          if ! git merge --no-edit FETCH_HEAD; then
+          git fetch --no-tags https://github.com/linuxserver/docker-kimai.git "refs/tags/${LS_RELEASE}"
+
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "linuxserver/docker-kimai ${LS_RELEASE} is already merged." >> "$GITHUB_STEP_SUMMARY"
+          elif git merge --no-edit -m "Merge linuxserver/docker-kimai ${LS_RELEASE}" FETCH_HEAD; then
+            git push origin HEAD:main
+            echo "Merged linuxserver/docker-kimai ${LS_RELEASE}." >> "$GITHUB_STEP_SUMMARY"
+          else
             {
-              echo "### Conflict with linuxserver/docker-kimai, nothing was pushed or built"
+              echo "### Conflict with linuxserver/docker-kimai ${LS_RELEASE}, nothing was pushed or built"
               echo
               git diff --name-only --diff-filter=U | sed 's/^/- /'
               echo
-              echo "Merge linuxserver/docker-kimai main locally, push main, then run this workflow again."
+              echo "Merge the tag locally (see POSTGRESQL.md), push main, then run this workflow again."
             } >> "$GITHUB_STEP_SUMMARY"
             git merge --abort
-            echo "::error::Merge conflict with linuxserver/docker-kimai, see the job summary"
+            echo "::error::Merge conflict with linuxserver/docker-kimai ${LS_RELEASE}, see the job summary"
             exit 1
           fi
-          git push origin HEAD:main
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "Merged linuxserver/docker-kimai: $(git log -1 --format=%h FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
-
-  release:
-    name: Find Kimai release
-    needs: sync
-    runs-on: ubuntu-latest
-    outputs:
-      kimai_release: ${{ steps.release.outputs.kimai_release }}
-      image: ${{ steps.release.outputs.image }}
-      build_date: ${{ steps.release.outputs.build_date }}
-    steps:
-      - name: Latest release of fouteox/kimai
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          release=$(gh api "repos/${OWNER}/kimai/releases/latest" --jq .tag_name)
-          if [ -z "$release" ]; then
-            echo "No release found in ${OWNER}/kimai"
-            exit 1
-          fi
-          echo "kimai_release=${release}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${OWNER,,}/kimai-linuxserver" >> "$GITHUB_OUTPUT"
-          echo "build_date=$(date '+%Y-%m-%dT%H:%M:%S%:z')" >> "$GITHUB_OUTPUT"
-          echo "Kimai release: ${release}" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build ${{ matrix.arch }}
-    needs: [sync, release]
+    needs: [plan, sync]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -108,6 +161,9 @@ jobs:
         with:
           ref: ${{ needs.sync.outputs.sha }}
           persist-credentials: false
+
+      - name: Build date
+        run: echo "BUILD_DATE=$(date '+%Y-%m-%dT%H:%M:%S%:z')" >> "$GITHUB_ENV"
 
       - name: Install buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -129,18 +185,19 @@ jobs:
           pull: true
           no-cache: true
           build-args: |
-            KIMAI_RELEASE=${{ needs.release.outputs.kimai_release }}
-            VERSION=${{ needs.release.outputs.kimai_release }}
-            BUILD_DATE=${{ needs.release.outputs.build_date }}
+            KIMAI_RELEASE=${{ needs.plan.outputs.kimai_release }}
+            VERSION=${{ needs.plan.outputs.tag }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          tags: ${{ needs.release.outputs.image }}:${{ matrix.arch }}-${{ needs.release.outputs.kimai_release }}
+            org.opencontainers.image.revision=${{ needs.sync.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.tag }}
+          tags: ${{ needs.plan.outputs.image }}:${{ matrix.arch }}-${{ needs.plan.outputs.tag }}
           push: true
 
   manifest:
     name: Publish multi-arch image
-    needs: [release, build]
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       packages: write # push to ghcr.io
@@ -157,12 +214,14 @@ jobs:
 
       - name: Create manifest
         env:
-          IMAGE: ${{ needs.release.outputs.image }}
-          RELEASE: ${{ needs.release.outputs.kimai_release }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          KIMAI_RELEASE: ${{ needs.plan.outputs.kimai_release }}
         run: |
           docker buildx imagetools create \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:${KIMAI_RELEASE}" \
             -t "${IMAGE}:latest" \
-            -t "${IMAGE}:${RELEASE}" \
-            "${IMAGE}:amd64-${RELEASE}" \
-            "${IMAGE}:arm64-${RELEASE}"
-          echo "Published ${IMAGE}:latest and ${IMAGE}:${RELEASE}" >> "$GITHUB_STEP_SUMMARY"
+            "${IMAGE}:amd64-${TAG}" \
+            "${IMAGE}:arm64-${TAG}"
+          echo "Published ${IMAGE}:${TAG}, :${KIMAI_RELEASE} and :latest" >> "$GITHUB_STEP_SUMMARY"
