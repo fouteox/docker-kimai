@@ -16,6 +16,7 @@ RUN \
     php85-intl \
     php85-ldap \
     php85-pdo_mysql \
+    php85-pdo_pgsql \
     php85-pecl-redis \
     php85-tokenizer \
     php85-xmlreader \
@@ -28,12 +29,12 @@ RUN \
   mkdir -p\
     /app/www && \
   if [ -z ${KIMAI_RELEASE+x} ]; then \
-    KIMAI_RELEASE=$(curl -sX GET "https://api.github.com/repos/kimai/kimai/releases/latest" \
+    KIMAI_RELEASE=$(curl -sX GET "https://api.github.com/repos/fouteox/kimai/releases/latest" \
       | jq -r '.tag_name'); \
   fi && \
   curl -o \
     /tmp/kimai.tar.gz -L \
-    "https://github.com/kimai/kimai/archive/refs/tags/${KIMAI_RELEASE}.tar.gz" && \
+    "https://github.com/fouteox/kimai/archive/refs/tags/${KIMAI_RELEASE}.tar.gz" && \
   tar xf \
     /tmp/kimai.tar.gz -C \
     /app/www --strip-components=1 && \

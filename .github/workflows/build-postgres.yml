@@ -1,0 +1,123 @@
+name: Build image (Kimai with PostgreSQL)
+
+# Fork only: linuxserver.io builds its images with Jenkins, which does not run on forks.
+# Builds Dockerfile (amd64) and Dockerfile.aarch64 (arm64) unchanged, with the latest release of fouteox/kimai
+# (Kimai 2 with PostgreSQL support), and publishes a multi-arch image to ghcr.io.
+# Runs on demand and every Monday, to get the updates of the linuxserver.io base image.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 4 * * 1'
+
+concurrency:
+  group: build-postgres
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  release:
+    name: Find Kimai release
+    runs-on: ubuntu-latest
+    if: github.repository_owner != 'linuxserver'
+    outputs:
+      kimai_release: ${{ steps.release.outputs.kimai_release }}
+      image: ${{ steps.release.outputs.image }}
+      build_date: ${{ steps.release.outputs.build_date }}
+    steps:
+      - name: Latest release of fouteox/kimai
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          release=$(gh api "repos/${OWNER}/kimai/releases/latest" --jq .tag_name)
+          if [ -z "$release" ]; then
+            echo "No release found in ${OWNER}/kimai"
+            exit 1
+          fi
+          echo "kimai_release=${release}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER,,}/kimai-linuxserver" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date '+%Y-%m-%dT%H:%M:%S%:z')" >> "$GITHUB_OUTPUT"
+          echo "Kimai release: ${release}" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: release
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            dockerfile: Dockerfile
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            dockerfile: Dockerfile.aarch64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          pull: true
+          no-cache: true
+          build-args: |
+            KIMAI_RELEASE=${{ needs.release.outputs.kimai_release }}
+            VERSION=${{ needs.release.outputs.kimai_release }}
+            BUILD_DATE=${{ needs.release.outputs.build_date }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: ${{ needs.release.outputs.image }}:${{ matrix.arch }}-${{ needs.release.outputs.kimai_release }}
+          push: true
+
+  manifest:
+    name: Publish multi-arch image
+    needs: [release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write # push to ghcr.io
+    steps:
+      - name: Install buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest
+        env:
+          IMAGE: ${{ needs.release.outputs.image }}
+          RELEASE: ${{ needs.release.outputs.kimai_release }}
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${RELEASE}" \
+            "${IMAGE}:amd64-${RELEASE}" \
+            "${IMAGE}:arm64-${RELEASE}"
+          echo "Published ${IMAGE}:latest and ${IMAGE}:${RELEASE}" >> "$GITHUB_STEP_SUMMARY"
