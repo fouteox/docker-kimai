@@ -14,6 +14,11 @@ name: Build image (Kimai with PostgreSQL)
 # Before building, the linuxserver.io release is merged into main. A merge conflict stops the workflow:
 # nothing is pushed or built, the job summary lists the files.
 #
+# The published image is signed and attested before any tag points to it: cosign keyless signature of the
+# multi-arch index, cosign attestation of the BuildKit SLSA v1 provenance of each architecture, and GitHub
+# artifact attestation. The certificate identity is this file on main, which the admission policy of
+# fouteox/gitops pins.
+#
 # Requires the GitHub App described in POSTGRESQL.md (variable SYNC_APP_CLIENT_ID, secret SYNC_APP_PRIVATE_KEY):
 # pushing workflow files from linuxserver.io needs more than the default token.
 
@@ -193,7 +198,8 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/${{ matrix.arch }}
-          provenance: false
+          # BuildKit SLSA v1 provenance with the build arguments (Kimai release) and the Git source.
+          provenance: mode=max,version=v1
           pull: true
           no-cache: true
           build-args: |
@@ -208,11 +214,15 @@ jobs:
           push: true
 
   manifest:
-    name: Publish multi-arch image
+    name: Sign and publish multi-arch image
     needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
+      attestations: write # GitHub artifact attestation
+      id-token: write # keyless signatures
       packages: write # push to ghcr.io
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
     steps:
       - name: Install buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -224,16 +234,89 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create manifest
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      # The index is assembled under a staging tag only: the published tags are moved to it once it is
+      # signed and attested, so a published tag never points to an unsigned image.
+      - name: Assemble the multi-arch index
+        id: index
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:unsigned-${TAG}" \
+            "${IMAGE}:amd64-${TAG}" \
+            "${IMAGE}:arm64-${TAG}"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:unsigned-${TAG}" --format '{{ json .Manifest }}' | jq -er .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # Cosign 3 stores the signature and the attestations as OCI 1.1 referrers of the index, the format the
+      # policy-controller of fouteox/gitops verifies. Each architecture's BuildKit provenance must come from
+      # this run before it is attested.
+      - name: Sign, attest and verify the index
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+          CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          EXPECTED_BUILDER_ID: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          image_ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "$image_ref"
+          for platform in linux/amd64 linux/arm64; do
+            provenance="$RUNNER_TEMP/provenance-${platform#linux/}.json"
+            docker buildx imagetools inspect "$image_ref" \
+              --format "{{ json (index .Provenance \"${platform}\").SLSA }}" > "$provenance"
+            [[ "$(jq -er .runDetails.builder.id "$provenance")" == "$EXPECTED_BUILDER_ID" ]]
+            [[ "$(jq -er .buildDefinition.buildType "$provenance")" == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md" ]]
+            jq -er .runDetails.metadata.finishedOn "$provenance" >/dev/null
+            cosign attest --yes --predicate "$provenance" --type slsaprovenance1 "$image_ref"
+          done
+          cosign verify \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$image_ref" >/dev/null
+          cosign verify-attestation \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --type slsaprovenance1 \
+            "$image_ref" >/dev/null
+
+      - name: Attest the index with GitHub
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.plan.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify the GitHub artifact attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/build-postgres.yml" \
+            --deny-self-hosted-runners \
+            --bundle-from-oci
+
+      - name: Publish the tags
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
           TAG: ${{ needs.plan.outputs.tag }}
           KIMAI_RELEASE: ${{ needs.plan.outputs.kimai_release }}
+          DIGEST: ${{ steps.index.outputs.digest }}
         run: |
           docker buildx imagetools create \
             -t "${IMAGE}:${TAG}" \
             -t "${IMAGE}:${KIMAI_RELEASE}" \
             -t "${IMAGE}:latest" \
-            "${IMAGE}:amd64-${TAG}" \
-            "${IMAGE}:arm64-${TAG}"
-          echo "Published ${IMAGE}:${TAG}, :${KIMAI_RELEASE} and :latest" >> "$GITHUB_STEP_SUMMARY"
+            "${IMAGE}@${DIGEST}"
+          echo "Published ${IMAGE}:${TAG}, :${KIMAI_RELEASE} and :latest = ${DIGEST}, signed and attested" >> "$GITHUB_STEP_SUMMARY"
