@@ -13,7 +13,17 @@ Usage is the same as the linuxserver.io image. For PostgreSQL, write the port in
 DATABASE_URL=postgresql://kimai:PASSWORD@postgres:5432/kimai?serverVersion=18&charset=utf8
 ```
 
-After a merge conflict: `git fetch https://github.com/linuxserver/docker-kimai.git tag <ls release> && git merge <ls release>`, resolve, push `main`, then run the workflow.
+The merge never takes what linuxserver.io does under `.github/workflows`: those workflows cannot run on a fork, and one it adds or changes would run here with the secrets of this repository. The summary of each run lists what was left out.
+
+After a merge conflict, merge by hand and keep that rule:
+
+```
+git fetch https://github.com/linuxserver/docker-kimai.git tag <ls release>
+git merge --no-commit --no-ff <ls release>
+git rm -r --force --cached --ignore-unmatch -- .github/workflows && rm -rf .github/workflows && git checkout HEAD -- .github/workflows
+```
+
+Resolve what is left, commit, push `main`, then run the workflow.
 
 Verify an image before deploying it:
 

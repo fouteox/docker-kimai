@@ -14,6 +14,9 @@ name: Build image (Kimai with PostgreSQL)
 # Before building, the linuxserver.io release is merged into main. A merge conflict stops the workflow:
 # nothing is pushed or built, the job summary lists the files.
 #
+# The merge never takes what linuxserver.io does under .github/workflows: those workflows cannot run on a
+# fork, and one it adds or changes would run here with the secrets of this repository.
+#
 # The published image is signed and attested before any tag points to it: cosign keyless signature of the
 # multi-arch index, cosign attestation of the BuildKit SLSA v1 provenance of each architecture, and GitHub
 # artifact attestation. The certificate identity is this file on main, which the admission policy of
@@ -139,20 +142,46 @@ jobs:
 
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
             echo "linuxserver/docker-kimai ${LS_RELEASE} is already merged." >> "$GITHUB_STEP_SUMMARY"
-          elif git merge --no-edit -m "Merge linuxserver/docker-kimai ${LS_RELEASE}" FETCH_HEAD; then
-            git push origin HEAD:main
-            echo "Merged linuxserver/docker-kimai ${LS_RELEASE}." >> "$GITHUB_STEP_SUMMARY"
           else
+            # Whatever linuxserver.io does under .github/workflows stays out of this repository: a
+            # workflow it adds or changes would run here, with the secrets of the sync GitHub App,
+            # as soon as this merge is pushed. The directory is put back exactly as this fork has
+            # it before the merge is committed, which also settles any conflict inside it.
+            base="$(git merge-base HEAD FETCH_HEAD)"
+            left_out="$(git diff --name-status "$base" FETCH_HEAD -- .github/workflows)"
+            git merge --no-commit --no-ff FETCH_HEAD || true
+            if ! git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then
+              echo "::error::Could not start the merge of linuxserver/docker-kimai ${LS_RELEASE}"
+              exit 1
+            fi
+            git rm -r --quiet --force --cached --ignore-unmatch -- .github/workflows
+            rm -rf .github/workflows
+            git checkout HEAD -- .github/workflows
+
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ -n $conflicts ]]; then
+              {
+                echo "### Conflict with linuxserver/docker-kimai ${LS_RELEASE}, nothing was pushed or built"
+                echo
+                while IFS= read -r line; do echo "- ${line}"; done <<< "$conflicts"
+                echo
+                echo "Merge the tag locally (see POSTGRESQL.md), push main, then run this workflow again."
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort
+              echo "::error::Merge conflict with linuxserver/docker-kimai ${LS_RELEASE}, see the job summary"
+              exit 1
+            fi
+            git commit --quiet -m "Merge linuxserver/docker-kimai ${LS_RELEASE}"
+            git push origin HEAD:main
             {
-              echo "### Conflict with linuxserver/docker-kimai ${LS_RELEASE}, nothing was pushed or built"
-              echo
-              git diff --name-only --diff-filter=U | sed 's/^/- /'
-              echo
-              echo "Merge the tag locally (see POSTGRESQL.md), push main, then run this workflow again."
+              echo "Merged linuxserver/docker-kimai ${LS_RELEASE}."
+              if [[ -n $left_out ]]; then
+                echo
+                echo "Left out, as every change of linuxserver.io under .github/workflows:"
+                echo
+                while IFS= read -r line; do echo "- ${line}"; done <<< "$left_out"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
-            git merge --abort
-            echo "::error::Merge conflict with linuxserver/docker-kimai ${LS_RELEASE}, see the job summary"
-            exit 1
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
